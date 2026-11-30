@@ -32,10 +32,10 @@ BBSCache::BBSCache(QObject *parent)
     m_rxListLine = QRegularExpression(
         "^\\s*(\\d+)\\s+"              // msg_id
         "(\\d{1,2}-\\w{3})\\s+"        // date (e.g. 18-Apr)
-        "([A-Z][\\$FNKP])\\s+"        // type (e.g. BN, B$, BF, BK, PN)
+        "([A-Z][\\$FNKPYD])\\s+"      // type (e.g. BN, B$, BF, BK, PN, PY)
         "(\\d+)\\s+"                   // size
         "(\\S+)\\s+"                   // category (e.g. WX, NEWS, ALL)
-        "@(\\S+)\\s+"                  // distribution (e.g. ON, USA, WW)
+        "(?:@(\\S+)\\s+)?"             // distribution (e.g. ON, USA, WW) - none on local personal mail
         "(\\S+)\\s+"                   // from callsign
         "(.+)$"                        // title (rest of line)
     );
@@ -107,6 +107,14 @@ void BBSCache::initDb()
            "cached_at INTEGER,"
            "UNIQUE(node_id, msg_id)"
            ")");
+
+    // Cached "?" command output — one blob per node, replaced on each capture
+    // so the operator doesn't have to re-ask the (often long) help every time.
+    q.exec("CREATE TABLE IF NOT EXISTS node_help ("
+           "node_id INTEGER PRIMARY KEY REFERENCES nodes(id),"
+           "help_text TEXT,"
+           "updated INTEGER"
+           ")");
 }
 
 int BBSCache::getOrCreateNode(const QString &callsign)
@@ -139,7 +147,12 @@ int BBSCache::getOrCreateNode(const QString &callsign)
 void BBSCache::storeBulletin(int nodeId, const QVariantMap &b)
 {
     QSqlQuery q(m_db);
-    q.prepare("INSERT OR REPLACE INTO bulletins "
+    // INSERT OR IGNORE (not REPLACE): a re-list (LL 50 after LL 25) must NOT
+    // overwrite an existing bulletin row — that would wipe the cached body the
+    // operator already read (losing its green/cached state). Bulletins are
+    // immutable (a given msg# never changes), so keeping the existing row is
+    // correct; only genuinely new message numbers get inserted.
+    q.prepare("INSERT OR IGNORE INTO bulletins "
               "(node_id, msg_id, date, type, size, category, dist, from_call, title, cached_at) "
               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     q.addBindValue(nodeId);
@@ -198,17 +211,32 @@ void BBSCache::onDataReceived(Ui_ListenSession *sess, const char *data, int len)
             skipIAC = false;                         // IAC + data byte consumed
             continue;
         }
-        if (c == '\r' || c == '\n' || (c >= 0x20 && c < 0x7F))
+        // Keep CR/LF, printable ASCII, and all high bytes (>= 0x80) — the
+        // latter are the UTF-8 bytes of accented characters (é è à ç É …).
+        // Dropping them (the old < 0x7F test) deleted the whole letter.
+        if (c == '\r' || c == '\n' || (c >= 0x20 && c != 0x7F))
             clean.append((char)c);
     }
 
-    // Append to line buffer
-    st.lineBuffer.append(QString::fromLatin1(clean));
+    // Append raw bytes; decode UTF-8 per complete line below so a multi-byte
+    // character is never split across TCP chunks.
+    st.lineBuffer.append(clean);
 
     // Process complete lines
     int pos;
     while ((pos = st.lineBuffer.indexOf('\r')) != -1) {
-        QString line = st.lineBuffer.left(pos).trimmed();
+        if (st.state == ReadingFile) {
+            // A file being read: keep its blank lines and indentation.
+            QString raw = QString::fromUtf8(st.lineBuffer.left(pos));
+            st.lineBuffer.remove(0, pos + 1);
+            if (!st.lineBuffer.isEmpty() && st.lineBuffer[0] == '\n')
+                st.lineBuffer.remove(0, 1);
+            while (raw.startsWith('\n')) raw.remove(0, 1);
+            while (!raw.isEmpty() && raw.at(raw.size() - 1).isSpace()) raw.chop(1);
+            processLine(sess, raw);
+            continue;
+        }
+        QString line = QString::fromUtf8(st.lineBuffer.left(pos)).trimmed();
         st.lineBuffer.remove(0, pos + 1);
 
         // Skip empty lines
@@ -224,7 +252,7 @@ void BBSCache::onDataReceived(Ui_ListenSession *sess, const char *data, int len)
 
     // Also check for \n without \r
     while ((pos = st.lineBuffer.indexOf('\n')) != -1) {
-        QString line = st.lineBuffer.left(pos).trimmed();
+        QString line = QString::fromUtf8(st.lineBuffer.left(pos)).trimmed();
         st.lineBuffer.remove(0, pos + 1);
 
         if (line.isEmpty())
@@ -237,12 +265,29 @@ void BBSCache::onDataReceived(Ui_ListenSession *sess, const char *data, int len)
     // (e.g. ">" or "de CALL>") with no line terminator, process it immediately.
     // BBS nodes often send the prompt without \r\n.
     {
-        QString pending = st.lineBuffer.trimmed();
+        QString pending = QString::fromUtf8(st.lineBuffer).trimmed();
         if (!pending.isEmpty() && detectPrompt(pending)) {
             st.lineBuffer.clear();
             processLine(sess, pending);
         }
     }
+}
+
+void BBSCache::beginQuiet(Ui_ListenSession *sess)
+{
+    if (!sess) return;
+    SessionState &st = m_sessions[sess];
+    st.quiet = true;
+    st.quietSince = QDateTime::currentMSecsSinceEpoch();
+}
+
+bool BBSCache::isQuiet(Ui_ListenSession *sess)
+{
+    if (!sess || !m_sessions.contains(sess)) return false;
+    SessionState &st = m_sessions[sess];
+    if (st.quiet && QDateTime::currentMSecsSinceEpoch() - st.quietSince > 120000)
+        st.quiet = false;                 // the prompt never came: show again
+    return st.quiet;
 }
 
 void BBSCache::onCommandSent(Ui_ListenSession *sess, const QString &cmd)
@@ -251,15 +296,18 @@ void BBSCache::onCommandSent(Ui_ListenSession *sess, const QString &cmd)
         return;
 
     SessionState &st = m_sessions[sess];
+    st.quiet = false;                     // a new command ends any quiet reply
     QString trimmed = cmd.trimmed().toUpper();
 
     if (st.state == AtPrompt) {
         if (trimmed.startsWith("LL") || trimmed.startsWith("L ") ||
             trimmed == "L" || trimmed.startsWith("LM") ||
             trimmed.startsWith("LB") || trimmed.startsWith("LT") ||
-            trimmed.startsWith("LP")) {
+            trimmed.startsWith("LP") || trimmed.startsWith("L>") ||
+            trimmed.startsWith("L<") || trimmed.startsWith("L@")) {
             // List command — switch to parsing list
             st.state = ParsingList;
+            m_lastList[st.nodeCall].clear();      // this reply's ids, from scratch
         }
         else if (trimmed.startsWith("R ")) {
             // Read command — extract message ID
@@ -276,6 +324,24 @@ void BBSCache::onCommandSent(Ui_ListenSession *sess, const QString &cmd)
             // Send Personal / Send Bulletin / Send Reply — composing, ignore incoming
             st.state = ComposingMessage;
         }
+        else if (trimmed == "FILES" || trimmed.startsWith("LISTF")) {
+            // FILES: "name size" per line until the prompt.
+            st.filesAccum.clear();
+            st.state = ReadingFiles;
+        }
+        else if (trimmed.startsWith("READ ") || trimmed.startsWith("READFILE ")) {
+            // READ <name>: the file's text until the prompt (name as typed).
+            st.fileName = cmd.trimmed().section(' ', 1).trimmed();
+            st.fileAccum.clear();
+            st.state = ReadingFile;
+        }
+        else if (trimmed == "?" || trimmed == "H" || trimmed == "HELP") {
+            // Help command — capture its (often long) output until the next
+            // prompt and cache it per node. Works at the node level and inside
+            // the BBS; the latest "?" wins for that node.
+            st.helpAccum.clear();
+            st.state = ReadingHelp;
+        }
     }
 }
 
@@ -283,18 +349,84 @@ void BBSCache::onCommandSent(Ui_ListenSession *sess, const QString &cmd)
 // Line processing — state machine
 // ============================================================================
 
+// Base callsign (SSID stripped, upper-cased) for comparing node identity, so
+// "VA2OPS" (from a prompt) and "VA2OPS-7" (from a banner) count as the same
+// station and don't create a duplicate or a false node-switch.
+static QString baseCall(const QString &call)
+{
+    return call.section('-', 0, 0).trimmed().toUpper();
+}
+
+void BBSCache::abortCapture(SessionState &st)
+{
+    st.state = Idle;
+    st.messageAccum.clear();
+    st.helpAccum.clear();
+    st.currentMsgId = 0;
+    st.bbsDetectedFired = false;
+}
+
+void BBSCache::onDisconnect(Ui_ListenSession *sess)
+{
+    if (!sess || !m_sessions.contains(sess))
+        return;
+    SessionState &st = m_sessions[sess];
+    QString node = st.nodeCall;
+    st.quiet = false;
+    abortCapture(st);
+    st.lineBuffer.clear();
+    emit disconnected(node);
+}
+
 void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
 {
     SessionState &st = m_sessions[sess];
 
+    // The BBS prompt is back: a quiet (No terminal) reply is complete.
+    if (st.quiet && detectPrompt(line))
+        st.quiet = false;
 
-    // Re-detection: if a new BBS banner with a different callsign arrives in any
-    // active state, reset the state machine. This handles connecting to a second
-    // node through a local node (e.g. attach 1 → C N3MEL-2).
-    if (st.state != Idle) {
+    // A "Disconnected" line ends the BBS context (node-reported). Abort any
+    // in-progress list/message capture so the reconnect/login banner that
+    // follows is NOT stored as a bulletin or message body. (A transport-level
+    // disconnect is handled the same way via onDisconnect().)
+    {
+        QString t = line.trimmed();
+        if (t.compare("Disconnected", Qt::CaseInsensitive) == 0
+            || t.startsWith("*** Disconnected", Qt::CaseInsensitive)
+            || t.startsWith("Disconnected from", Qt::CaseInsensitive)) {
+            QString node = st.nodeCall;
+            abortCapture(st);
+            emit disconnected(node);
+            return;
+        }
+    }
+
+
+    // Re-detect a node switch, but ONLY when at a prompt / freshly connected --
+    // NEVER mid-list or mid-message, where a bulletin/body line that happens to
+    // match a banner or prompt pattern would wrongly reset the machine and drop
+    // nodeDbId (losing the rest of the list). Switch on a connect banner OR a
+    // "de CALL>" prompt whose *base* callsign differs from the current node, so
+    // connecting to a second BBS is recognised even when its banner isn't.
+    if (st.state == Connected || st.state == AtPrompt) {
         QString newCall;
-        if (detectBanner(line, newCall) && !newCall.isEmpty() && newCall != st.nodeCall) {
-            bbsLog(QString("BBSCache: re-detected new node %1 (was %2)").arg(newCall).arg(st.nodeCall));
+        QString bCall;
+        if (detectBanner(line, bCall) && !bCall.isEmpty()
+            && baseCall(bCall) != baseCall(st.nodeCall)) {
+            newCall = bCall;                      // banner-based switch
+        }
+        else if (!st.nodeCall.isEmpty()) {
+            auto pm = m_rxPrompt.match(line);     // prompt-based switch
+            if (pm.hasMatch()) {
+                QString pc = pm.captured(1);
+                if (!pc.isEmpty() && baseCall(pc) != baseCall(st.nodeCall))
+                    newCall = pc;
+            }
+        }
+        if (!newCall.isEmpty()) {
+            bbsLog(QString("BBSCache: node switch -> %1 (was %2)")
+                   .arg(newCall).arg(st.nodeCall));
             st.state = Connected;
             st.nodeCall = newCall;
             st.nodeDbId = -1;
@@ -329,8 +461,12 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
             }
         }
 
-        // Look for prompt after connection
-        if (st.state == Connected && detectPrompt(line)) {
+        // Look for the BBS prompt. A "Connected to BBS" banner (which sets
+        // Connected) isn't always present — a LOCAL / Telnet BBS you enter by
+        // typing "BBS" at your own node emits no banner at all, so accept the
+        // prompt on its own and pull the node call from it. Remote nodes are
+        // unaffected: they still reach here via the banner first.
+        if (detectPrompt(line)) {
             // If nodeCall wasn't set from banner, extract from prompt
             if (st.nodeCall.isEmpty()) {
                 auto pm = m_rxPrompt.match(line);
@@ -364,6 +500,7 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
         // Check for prompt (end of list)
         if (detectPrompt(line)) {
             st.state = AtPrompt;
+            emit bulletinsUpdated(st.nodeCall);   // list finished — refresh views
             break;
         }
 
@@ -372,6 +509,7 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
         if (parseListLine(line, bulletin) && st.nodeDbId > 0) {
             bbsLog(QString("BBSCache: storing bulletin %1 for node %2").arg(bulletin["msg_id"].toString()).arg(st.nodeCall));
             storeBulletin(st.nodeDbId, bulletin);
+            m_lastList[st.nodeCall].append(bulletin["msg_id"].toInt());
         } else {
             bbsLog(QString("BBSCache: parseListLine FAILED or nodeDbId invalid (%1) for: %2").arg(st.nodeDbId).arg(line));
         }
@@ -386,6 +524,54 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
         break;
     }
 
+    case ReadingFiles:
+    {
+        if (detectPrompt(line)) {
+            m_files[st.nodeCall] = st.filesAccum;
+            st.filesAccum.clear();
+            st.state = AtPrompt;
+            emit filesListed(st.nodeCall);
+            break;
+        }
+        static const QRegularExpression rxFile("^\\s*(\\S+)\\s+(\\d+)\\s*$");
+        const QRegularExpressionMatch m = rxFile.match(line);
+        if (m.hasMatch())
+            st.filesAccum.append(qMakePair(m.captured(1), m.captured(2).toLongLong()));
+        break;
+    }
+
+    case ReadingFile:
+    {
+        if (detectPrompt(line)) {
+            QString text = st.fileAccum;
+            while (text.endsWith('\n')) text.chop(1);
+            m_fileText[st.nodeCall][st.fileName] = text;
+            st.fileAccum.clear();
+            st.state = AtPrompt;
+            emit fileRead(st.nodeCall, st.fileName);
+            break;
+        }
+        st.fileAccum.append(line + "\n");
+        break;
+    }
+
+    case ReadingHelp:
+    {
+        // The "?" output runs until the next prompt. Accumulate it, then cache
+        // the whole block for this node and let any open viewer refresh.
+        if (detectPrompt(line)) {
+            if (st.nodeDbId > 0 && !st.helpAccum.trimmed().isEmpty()) {
+                storeNodeHelp(st.nodeDbId, st.helpAccum);
+                emit nodeHelpUpdated(st.nodeCall);
+            }
+            st.helpAccum.clear();
+            st.state = AtPrompt;
+            break;
+        }
+        st.helpAccum.append(line + "\n");
+        break;
+    }
+
     case ReadingMessage:
     {
         // Check for end of message
@@ -394,6 +580,7 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
             // Store the accumulated message body
             if (st.nodeDbId > 0 && st.currentMsgId > 0) {
                 storeMessageBody(st.nodeDbId, st.currentMsgId, st.messageAccum);
+                emit messageStored(st.nodeCall, st.currentMsgId);
             }
             st.messageAccum.clear();
             st.currentMsgId = 0;
@@ -407,6 +594,7 @@ void BBSCache::processLine(Ui_ListenSession *sess, const QString &line)
         if (detectPrompt(line)) {
             if (st.nodeDbId > 0 && st.currentMsgId > 0) {
                 storeMessageBody(st.nodeDbId, st.currentMsgId, st.messageAccum);
+                emit messageStored(st.nodeCall, st.currentMsgId);
             }
             st.messageAccum.clear();
             st.currentMsgId = 0;
@@ -583,6 +771,80 @@ bool BBSCache::hasCache(const QString &node)
     return q.next() && q.value(0).toInt() > 0;
 }
 
+
+void BBSCache::storeNodeHelp(int nodeId, const QString &text)
+{
+    if (!m_db.isOpen() || nodeId <= 0)
+        return;
+    QSqlQuery q(m_db);
+    q.prepare("INSERT OR REPLACE INTO node_help (node_id, help_text, updated) "
+              "VALUES (?, ?, ?)");
+    q.addBindValue(nodeId);
+    q.addBindValue(text);
+    q.addBindValue(QDateTime::currentSecsSinceEpoch());
+    q.exec();
+}
+
+
+QString BBSCache::getNodeHelp(const QString &node)
+{
+    if (!m_db.isOpen())
+        return QString();
+    QSqlQuery q(m_db);
+    q.prepare("SELECT h.help_text FROM node_help h "
+              "JOIN nodes n ON n.id = h.node_id WHERE n.callsign = ?");
+    q.addBindValue(node);
+    if (q.exec() && q.next())
+        return q.value(0).toString();
+    return QString();
+}
+
+
+qint64 BBSCache::getNodeHelpUpdated(const QString &node)
+{
+    if (!m_db.isOpen())
+        return 0;
+    QSqlQuery q(m_db);
+    q.prepare("SELECT h.updated FROM node_help h "
+              "JOIN nodes n ON n.id = h.node_id WHERE n.callsign = ?");
+    q.addBindValue(node);
+    if (q.exec() && q.next())
+        return q.value(0).toLongLong();
+    return 0;
+}
+
+
+QString BBSCache::nodeForSession(Ui_ListenSession *sess)
+{
+    if (!sess || !m_sessions.contains(sess))
+        return QString();
+    return m_sessions[sess].nodeCall;
+}
+
+
+QString BBSCache::readCommandForLine(const QString &line)
+{
+    // A list entry begins "<num> <dd-MMM> <type>" for BOTH bulletins (which
+    // then carry a "@dist", e.g. "SITREP @WW") AND personal / other messages
+    // (PN, PK, ...) which have NO @dist at all (e.g.
+    // "16424 09-Nov PN 15 VA2GWM VA2OPS Test"). For a one-click read we only
+    // need the message number, so match loosely on num + date + a type letter
+    // and do NOT require the bulletin-only @dist field -- that mandatory "@"
+    // was exactly why a personal message (often the newest/first entry) wasn't
+    // clickable. Unanchored, so it still works if the line shares a block with
+    // other text.
+    static const QRegularExpression rx(
+        "(\\d+)\\s+\\d{1,2}-\\w{3}\\s+[A-Za-z]",
+        QRegularExpression::CaseInsensitiveOption);
+    auto m = rx.match(line);
+    if (m.hasMatch()) {
+        int id = m.captured(1).toInt();
+        if (id > 0)
+            return QString("R %1").arg(id);
+    }
+    return QString();
+}
+
 void BBSCache::clearCache(const QString &node)
 {
     QSqlQuery q(m_db);
@@ -590,6 +852,29 @@ void BBSCache::clearCache(const QString &node)
               "(SELECT id FROM nodes WHERE callsign = ?)");
     q.addBindValue(node);
     q.exec();
+}
+
+int BBSCache::countOlderThan(const QString &node, int msgId)
+{
+    QSqlQuery q(m_db);
+    q.prepare("SELECT COUNT(*) FROM bulletins WHERE node_id = "
+              "(SELECT id FROM nodes WHERE callsign = ?) AND msg_id < ?");
+    q.addBindValue(node);
+    q.addBindValue(msgId);
+    return (q.exec() && q.next()) ? q.value(0).toInt() : 0;
+}
+
+int BBSCache::clearOlderThan(const QString &node, int msgId)
+{
+    QSqlQuery q(m_db);
+    q.prepare("DELETE FROM bulletins WHERE node_id = "
+              "(SELECT id FROM nodes WHERE callsign = ?) AND msg_id < ?");
+    q.addBindValue(node);
+    q.addBindValue(msgId);
+    if (!q.exec()) return -1;
+    bbsLog(QString("BBSCache: cleared %1 bulletins of %2 older than %3")
+               .arg(q.numRowsAffected()).arg(node).arg(msgId));
+    return q.numRowsAffected();
 }
 
 void BBSCache::clearAll()

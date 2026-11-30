@@ -79,7 +79,13 @@
 #include "BBSDirectory.h"
 #include "BBSDirectoryDialog.h"
 #include "BulletinOutboxDialog.h"
+#include "BulletinLiveSender.h"
+#include "NodeHelpDialog.h"
+#include "Bbs2Window.h"
+#include "Node2Window.h"
 #include <QFile>
+#include <QDateTime>
+#include <QTextFormat>
 #include <QRegularExpression>
 #include <QMessageBox>
 #include <time.h>
@@ -453,6 +459,131 @@ bool Cascading = false;		// Set to stop size being saved when cascading
 QMdiSubWindow * ActiveSubWindow = NULL;
 Ui_ListenSession * ActiveSession = NULL;
 
+// --- Live bulletin send bridge -------------------------------------------
+// Implemented here because this is where the session globals (ActiveSession,
+// VARASock) live. Declared in BulletinLiveSender.h so the composer / outbox
+// can call them without pulling in this header.
+
+// The active session is a live Telnet link when it has a connected plain-TCP
+// clientSocket and is NOT an AGW / KISS / VARA-or-Mercury modem session. This
+// mirrors the per-session branch in LreturnPressed() / SocketFlush().
+bool liveSessionIsTelnet()
+{
+	Ui_ListenSession *s = ActiveSession;
+	if (!s) return false;
+	if (s->AGWSession || s->KISSSession) return false;          // packet
+	if (VARASock && VARASock->Sess == s) return false;          // VARA / Mercury
+	return s->clientSocket &&
+	       s->clientSocket->state() == QAbstractSocket::ConnectedState;
+}
+
+bool liveBulletinSend(const Bulletin &b)
+{
+	// Post over whatever the active session is connected on (Telnet or on air).
+	if (!g_bulletinLive || !liveSessionConnected() || g_bulletinLive->busy())
+		return false;
+	return g_bulletinLive->start(b, ActiveSession, liveSessionIsTelnet());
+}
+
+// Is the active session currently connected on ANY transport (VARA/Mercury,
+// AGW/KISS packet, or Telnet)? Used by the BBS2 window to disable commands
+// (LL/Read/…) when there's no live link to send them over.
+bool liveSessionConnected()
+{
+	Ui_ListenSession *s = ActiveSession;
+	if (!s) return false;
+	if (VARASock && VARASock->Sess == s) return true;          // VARA / Mercury
+	if (s->AGWSession || s->KISSSession) return true;          // packet
+	return s->clientSocket &&
+	       s->clientSocket->state() == QAbstractSocket::ConnectedState;
+}
+
+// --- Node-help "?" bridge ------------------------------------------------
+// mythis is the main window (set in the ctor). Routing through
+// sendActiveSessionCommand() reuses the exact typed-command path — echo,
+// onCommandSent (which starts the "?" capture) and the correct transport
+// (Telnet / VARA / Mercury / AGW / KISS) — so Refresh works on RF too.
+void liveRequestNodeHelp()
+{
+	if (mythis)
+		static_cast<QtTermTCP *>(mythis)->sendActiveSessionCommand("?");
+}
+
+// Send an arbitrary command over the active session (for the BBS2 window's
+// live Read, etc.) — reuses the typed-command path so the BBS cache captures
+// the reply the same way.
+void liveSendBbsCommand(const QString &cmd)
+{
+	if (mythis)
+		static_cast<QtTermTCP *>(mythis)->sendActiveSessionCommand(cmd);
+}
+
+// BBS 2.0 "No terminal": send without echoing the command, and keep the
+// reply out of the terminal until the BBS prompt returns (BBSCache quiet).
+bool g_quietSend = false;
+
+void liveSendBbsCommandQuiet(const QString &cmd)
+{
+	if (!mythis)
+		return;
+	g_quietSend = true;
+	static_cast<QtTermTCP *>(mythis)->sendActiveSessionCommand(cmd);
+	g_quietSend = false;
+	if (g_bbsCache && ActiveSession)
+		g_bbsCache->beginQuiet(ActiveSession);
+}
+
+// Node 2.0 "No terminal": send without echoing the command in the terminal
+// (the reply is kept out by Node2Window::hidesTerminal).
+void liveSendCommandNoEcho(const QString &cmd)
+{
+	if (!mythis)
+		return;
+	g_quietSend = true;
+	static_cast<QtTermTCP *>(mythis)->sendActiveSessionCommand(cmd);
+	g_quietSend = false;
+}
+
+Ui_ListenSession *liveActiveSession()
+{
+	return ActiveSession;
+}
+
+QString liveActiveNode()
+{
+	if (!g_bbsCache || !ActiveSession)
+		return QString();
+	return g_bbsCache->nodeForSession(ActiveSession);
+}
+
+// --- Raw session logger --------------------------------------------------
+// Toggled from Setup > "Log Session to File". Writes a full transcript of the
+// session: node output verbatim (so prompts, column layouts and CR/LF are
+// preserved exactly) and each command the operator sends, tagged + timestamped
+// so a response can be matched to the command that produced it. For capturing
+// a real BBS session to design against.
+static QFile g_sessionLog;
+static bool  g_sessionLogOn = false;
+
+void sessionLogRx(const char *data, int len)
+{
+	if (g_sessionLogOn && g_sessionLog.isOpen() && data && len > 0) {
+		g_sessionLog.write(data, len);     // verbatim node output
+		g_sessionLog.flush();
+	}
+}
+
+void sessionLogTx(const QString &cmd)
+{
+	if (g_sessionLogOn && g_sessionLog.isOpen()) {
+		QByteArray line = "\n[TX " +
+			QDateTime::currentDateTime().toString("HH:mm:ss").toUtf8() +
+			"] " + cmd.toUtf8() + "\n";
+		g_sessionLog.write(line);
+		g_sessionLog.flush();
+	}
+}
+
 Ui_ListenSession * newWindow(QObject * parent, int Type, const char * Label = nullptr);
 void Send_AGW_C_Frame(Ui_ListenSession * Sess, int Port, char * CallFrom, char * CallTo, char * Data, int DataLen);
 void AGW_AX25_data_in(void * AX25Sess, unsigned char * data, int Len);
@@ -631,6 +762,35 @@ void DoTermResize(Ui_ListenSession * Sess)
 	}
 }
 
+// Returns the "R <id>" read command for the bulletin line under `pos` in the
+// terminal, or empty. Tries the visual line first; if that misses — the very
+// first list entry shares a text block with the echoed command (which has no
+// newline before the BBS reply, so they fuse into one block) — it falls back to
+// the whole block so that first entry is detected too. On success *outCur is the
+// cursor to highlight.
+QString QtTermTCP::bulletinCmdAt(QTextEdit *tw, const QPoint &pos, QTextCursor *outCur)
+{
+	if (!g_bbsCache || !tw)
+		return QString();
+
+	QTextCursor cLine = tw->cursorForPosition(pos);
+	cLine.select(QTextCursor::LineUnderCursor);
+	QString cmd = g_bbsCache->readCommandForLine(cLine.selectedText());
+	if (!cmd.isEmpty()) {
+		if (outCur) *outCur = cLine;
+		return cmd;
+	}
+
+	QTextCursor cBlk = tw->cursorForPosition(pos);
+	cBlk.select(QTextCursor::BlockUnderCursor);
+	cmd = g_bbsCache->readCommandForLine(cBlk.selectedText());
+	if (!cmd.isEmpty()) {
+		if (outCur) *outCur = cBlk;
+		return cmd;
+	}
+	return QString();
+}
+
 bool QtTermTCP::eventFilter(QObject* obj, QEvent *event)
 {
 	// See if from a Listening Session
@@ -803,6 +963,79 @@ bool QtTermTCP::eventFilter(QObject* obj, QEvent *event)
 				return QMainWindow::eventFilter(obj, event);
 			}
 		}
+
+		// Clickable bulletin lines in the terminal. A plain left-click on a
+		// recognised BBS list line prefills "R <msgid>" into the input box so
+		// the operator never retypes (or mistypes) the message number. Hover
+		// shows a hand cursor over clickable lines; drag-select is untouched.
+		if (g_bbsCache && Sess->termWindow && Sess->termWindow->viewport() == obj)
+		{
+			if (event->type() == QEvent::MouseMove)
+			{
+				QMouseEvent *m = static_cast<QMouseEvent *>(event);
+				QTextCursor c = Sess->termWindow->cursorForPosition(m->pos());
+				int block = c.blockNumber();
+				if (block != m_termHoverBlock)        // only when the line changes
+				{
+					m_termHoverBlock = block;
+					QTextCursor hc;
+					bool hit = !bulletinCmdAt(Sess->termWindow, m->pos(), &hc).isEmpty();
+					Sess->termWindow->viewport()->setCursor(
+						hit ? Qt::PointingHandCursor : Qt::IBeamCursor);
+
+					// Highlight the hovered clickable line as a link affordance
+					// (DOS-style). An ExtraSelection is an overlay, so the
+					// terminal's own text/colours are untouched and it clears
+					// cleanly. Background is used (not underline) because overlay
+					// selections render colour reliably but not font changes.
+					QList<QTextEdit::ExtraSelection> sels;
+					if (hit)
+					{
+						QTextEdit::ExtraSelection sel;
+						sel.cursor = hc;
+						sel.cursor.clearSelection();   // caret in the line; FullWidth fills the row
+						sel.format.setBackground(QColor(64, 160, 255, 90));
+						sel.format.setProperty(QTextFormat::FullWidthSelection, true);
+						sels.append(sel);
+					}
+					Sess->termWindow->setExtraSelections(sels);
+				}
+				return false;
+			}
+			if (event->type() == QEvent::Leave)
+			{
+				// Mouse left the terminal — drop the hover underline + cursor.
+				m_termHoverBlock = -1;
+				Sess->termWindow->setExtraSelections(QList<QTextEdit::ExtraSelection>());
+				Sess->termWindow->viewport()->setCursor(Qt::IBeamCursor);
+				return false;
+			}
+			if (event->type() == QEvent::MouseButtonPress)
+			{
+				QMouseEvent *m = static_cast<QMouseEvent *>(event);
+				if (m->button() == Qt::LeftButton)
+					m_termClickPos = m->pos();
+				return false;   // let normal cursor/selection handling proceed
+			}
+			if (event->type() == QEvent::MouseButtonRelease)
+			{
+				QMouseEvent *m = static_cast<QMouseEvent *>(event);
+				// Only a genuine click (no drag) and no active selection.
+				if (m->button() == Qt::LeftButton
+					&& (m->pos() - m_termClickPos).manhattanLength() < 4
+					&& Sess->termWindow->textCursor().selectedText().isEmpty())
+				{
+					QString cmd = bulletinCmdAt(Sess->termWindow, m->pos(), nullptr);
+					if (!cmd.isEmpty() && Sess->inputWindow)
+					{
+						Sess->inputWindow->setText(cmd);
+						Sess->inputWindow->setFocus();
+						Sess->inputWindow->end(false);   // cursor to end, ready for Enter
+					}
+				}
+				return false;   // don't consume — keeps QTextEdit mouse state sane
+			}
+		}
 	}
 	return QMainWindow::eventFilter(obj, event);
 }
@@ -958,6 +1191,12 @@ Ui_ListenSession * newWindow(QObject * parent, int Type, const char * Label)
 
 		mythis->connect(Sess->termWindow, SIGNAL(selectionChanged()), parent, SLOT(onTEselectionChanged()));
 
+		// Make BBS bulletin-list lines clickable: filter the term viewport's
+		// mouse events (hover -> hand cursor, click -> prefill "R <id>"). Mouse
+		// tracking lets the hover cursor update without a button held down.
+		Sess->termWindow->viewport()->installEventFilter(parent);
+		Sess->termWindow->viewport()->setMouseTracking(true);
+
 		Sess->inputWindow = new QLineEdit(Sess);
 		Sess->inputWindow->installEventFilter(parent);
 		Sess->inputWindow->setFont(font);
@@ -1058,6 +1297,18 @@ QtTermTCP::QtTermTCP(QWidget *parent) : QMainWindow(parent)
 	g_bbsCache = new BBSCache(this);
 	connect(g_bbsCache, SIGNAL(bbsDetected(Ui_ListenSession*, const QString&)),
 	        this, SLOT(onBBSDetected(Ui_ListenSession*, const QString&)));
+
+	// Live bulletin sender — posts a bulletin over the operator's current
+	// Telnet session. Report the receipt (or failure) when it finishes; the
+	// outbox auto-refreshes from its file watcher.
+	g_bulletinLive = new BulletinLiveSender(this);
+	connect(g_bulletinLive, &BulletinLiveSender::finished, this,
+	        [this](bool ok, const QString &detail) {
+		if (ok)
+			QMessageBox::information(this, "Bulletin sent", detail);
+		else
+			QMessageBox::warning(this, "Bulletin send failed", detail);
+	});
 
 	// Set background colours
 
@@ -1225,7 +1476,12 @@ QtTermTCP::QtTermTCP(QWidget *parent) : QMainWindow(parent)
 		connect(actHost[i], SIGNAL(triggered()), this, SLOT(Connect()));
 	}
 
+#ifdef ANDROID
 	discAction = mymenuBar->addAction("&Disconnect");
+#else
+	// LiaisonOS: Disconnect is a button on the top toolbar, not a menu-bar item.
+	discAction = new QAction("Disconnect", this);
+#endif
 
 	// Place discAction in mac preferences menu, otherwise it doesn't appear
 	if (is_mac == true) {
@@ -1276,6 +1532,14 @@ QtTermTCP::QtTermTCP(QWidget *parent) : QMainWindow(parent)
 
 		actSetup[i]->setFont(*menufont);
 	}
+
+	// Raw session capture — writes the whole session to a timestamped file for
+	// analysis / designing against a real BBS.
+	sessionLogAction = new QAction("Log Session to File", this);
+	sessionLogAction->setCheckable(true);
+	setupMenu->addAction(sessionLogAction);
+	connect(sessionLogAction, SIGNAL(toggled(bool)), this, SLOT(toggleSessionLog(bool)));
+	sessionLogAction->setFont(*menufont);
 
 
 	// Setup Presentation Options
@@ -1338,7 +1602,10 @@ QtTermTCP::QtTermTCP(QWidget *parent) : QMainWindow(parent)
 	connect(KISSAction, SIGNAL(triggered()), this, SLOT(KISSSlot()));
 	KISSAction->setFont(*menufont);
 
-	bbsMenu = mymenuBar->addMenu(tr("&BBS"));
+	// LiaisonOS: no BBS menu any more - Node 2.0 holds the BBS (cache,
+	// bulletins, node commands) and the Directory is a toolbar button. The
+	// actions stay defined; the menu is just not on the menu bar.
+	bbsMenu = new QMenu(tr("&BBS"), this);
 
 	bbsDirectoryAction = new QAction("BBS Directory", this);
 	bbsMenu->addAction(bbsDirectoryAction);
@@ -1354,6 +1621,79 @@ QtTermTCP::QtTermTCP(QWidget *parent) : QMainWindow(parent)
 	bbsMenu->addAction(bulletinOutboxAction);
 	connect(bulletinOutboxAction, SIGNAL(triggered()), this, SLOT(showBulletinOutbox()));
 	bulletinOutboxAction->setFont(*menufont);
+
+	nodeHelpAction = new QAction("Node Commands (?)", this);
+	bbsMenu->addAction(nodeHelpAction);
+	connect(nodeHelpAction, SIGNAL(triggered()), this, SLOT(showNodeHelp()));
+	nodeHelpAction->setFont(*menufont);
+
+	bbs2Action = new QAction("BBS 2.0 (GUI)", this);
+	bbsMenu->addAction(bbs2Action);
+	connect(bbs2Action, SIGNAL(triggered()), this, SLOT(showBbs2()));
+	bbs2Action->setFont(*menufont);
+
+	node2Action = new QAction("Node 2.0 (GUI)", this);
+	bbsMenu->addAction(node2Action);
+	connect(node2Action, SIGNAL(triggered()), this, SLOT(showNode2()));
+	node2Action->setFont(*menufont);
+
+#ifndef ANDROID
+	// LiaisonOS top toolbar: Disconnect, Node 2.0, Directory - icon + text.
+	// (Connect stays in the menu bar, for its host submenus.) Desktop-theme
+	// icons when the theme has them, Qt's built-in ones otherwise.
+	{
+		QToolBar *liBar = new QToolBar("LiaisonOS", this);
+		liBar->setObjectName("liaisonToolbar");
+		liBar->setMovable(false);
+		liBar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+		liBar->setIconSize(QSize(20, 20));
+		liBar->setFont(*menufont);
+		addToolBar(Qt::TopToolBarArea, liBar);
+
+		auto icon = [this](const char *theme, QStyle::StandardPixmap fallback) {
+			return QIcon::fromTheme(theme, style()->standardIcon(fallback));
+		};
+		{
+			// Disconnect: a red circle with a white cross (no colour icon in the theme).
+			QPixmap px(40, 40);
+			px.fill(Qt::transparent);
+			QPainter pt(&px);
+			pt.setRenderHint(QPainter::Antialiasing);
+			pt.setPen(Qt::NoPen);
+			pt.setBrush(QColor("#c62828"));
+			pt.drawEllipse(2, 2, 36, 36);
+			pt.setPen(QPen(Qt::white, 5, Qt::SolidLine, Qt::RoundCap));
+			pt.drawLine(13, 13, 27, 27);
+			pt.drawLine(27, 13, 13, 27);
+			pt.end();
+			QIcon ic(px);
+			QPixmap gray(40, 40);                   // disabled: grey circle
+			gray.fill(Qt::transparent);
+			QPainter pg(&gray);
+			pg.setRenderHint(QPainter::Antialiasing);
+			pg.setPen(Qt::NoPen);
+			pg.setBrush(QColor("#9e9e9e"));
+			pg.drawEllipse(2, 2, 36, 36);
+			pg.setPen(QPen(QColor("#eeeeee"), 5, Qt::SolidLine, Qt::RoundCap));
+			pg.drawLine(13, 13, 27, 27);
+			pg.drawLine(27, 13, 13, 27);
+			pg.end();
+			ic.addPixmap(gray, QIcon::Disabled);
+			discAction->setIcon(ic);
+		}
+		discAction->setToolTip("Disconnect the active session.");
+		liBar->addAction(discAction);
+		liBar->addSeparator();
+		node2Action->setText("Node 2.0");
+		node2Action->setIcon(icon("network-server", QStyle::SP_ComputerIcon));
+		node2Action->setToolTip("The node's applications as tabs (BBS, WX, CHAT, ...).");
+		liBar->addAction(node2Action);
+		bbsDirectoryAction->setText("Directory");
+		bbsDirectoryAction->setIcon(icon("x-office-addressbook", QStyle::SP_FileDialogDetailedView));
+		bbsDirectoryAction->setToolTip("The BBS Directory.");
+		liBar->addAction(bbsDirectoryAction);
+	}
+#endif
 
 	setupMenu->addSeparator();
 
@@ -1603,15 +1943,94 @@ void QtTermTCP::showBulletinOutbox()
 	m_bulletinOutboxDialog->activateWindow();
 }
 
+void QtTermTCP::sendActiveSessionCommand(const QString &cmd)
+{
+	// Reuse the exact typed-command path so echo, the BBS-cache command tap
+	// (onCommandSent) and transport selection all behave identically.
+	if (!ActiveSession || !ActiveSession->inputWindow)
+		return;
+	ActiveSession->inputWindow->setText(cmd);
+	LreturnPressed(ActiveSession);
+}
+
+void QtTermTCP::toggleSessionLog(bool on)
+{
+	if (on) {
+		QString path = QStandardPaths::writableLocation(QStandardPaths::HomeLocation)
+			+ "/qttermtcp-session-"
+			+ QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".log";
+		g_sessionLog.setFileName(path);
+		if (g_sessionLog.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+			g_sessionLogOn = true;
+			QByteArray hdr = "# QtTermTCP session log - " +
+				QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8() + "\n";
+			g_sessionLog.write(hdr);
+			g_sessionLog.flush();
+			QMessageBox::information(this, "Session logging",
+				"Logging this session to:\n" + path +
+				"\n\nUncheck 'Log Session to File' to stop.");
+		} else {
+			g_sessionLogOn = false;
+			sessionLogAction->setChecked(false);
+			QMessageBox::warning(this, "Session logging",
+				"Could not open log file:\n" + path);
+		}
+	} else {
+		g_sessionLogOn = false;
+		if (g_sessionLog.isOpen())
+			g_sessionLog.close();
+	}
+}
+
+void QtTermTCP::showNodeHelp()
+{
+	if (!m_nodeHelpDialog) {
+		m_nodeHelpDialog = new NodeHelpDialog(this);
+		connect(m_nodeHelpDialog, &QDialog::finished, this, [this]() {
+			m_nodeHelpDialog = nullptr;
+		});
+	}
+	m_nodeHelpDialog->show();
+	m_nodeHelpDialog->raise();
+	m_nodeHelpDialog->activateWindow();
+}
+
+void QtTermTCP::showBbs2()
+{
+	if (!m_bbs2Window) {
+		m_bbs2Window = new Bbs2Window(this);
+		connect(m_bbs2Window, &QDialog::finished, this, [this]() {
+			m_bbs2Window = nullptr;
+		});
+	}
+	m_bbs2Window->show();
+	m_bbs2Window->raise();
+	m_bbs2Window->activateWindow();
+}
+
+void QtTermTCP::showNode2()
+{
+	if (!m_node2Window) {
+		m_node2Window = new Node2Window(this);
+		connect(m_node2Window, &QDialog::finished, this, [this]() {
+			m_node2Window->deleteLater();
+			m_node2Window = nullptr;
+		});
+	}
+	m_node2Window->show();
+	m_node2Window->raise();
+	m_node2Window->activateWindow();
+}
+
 void QtTermTCP::showBBSDirectory()
 {
     // Initialize global directory instance once
     if (!g_bbsDirectory) {
+        // The directory loads its own database when created. Only when that
+        // is empty, start from the JSON shipped next to the binary (reading
+        // the database file as JSON gave "JSON parse error: illegal value").
         g_bbsDirectory = new BBSDirectory(this);
-        QString localPath = g_bbsDirectory->localFilePath();
-        if (QFile::exists(localPath))
-            g_bbsDirectory->loadFromFile(localPath);
-        else {
+        if (g_bbsDirectory->stations().isEmpty()) {
             QString bundled = QCoreApplication::applicationDirPath() + "/bbs-directory.json";
             if (QFile::exists(bundled))
                 g_bbsDirectory->loadFromFile(bundled);
@@ -2403,6 +2822,17 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 {
 	QByteArray stringData = Sess->inputWindow->text().toUtf8();
 
+	// Don't echo a password: if the current (unterminated) prompt still on
+	// screen looks like a password prompt, suppress the echo of what the
+	// operator types (it is still sent to the node — just not shown).
+	bool suppressEcho = false;
+	if (Sess->OutputSaveLen > 0) {
+		QString curPrompt = QString::fromUtf8(Sess->OutputSave, Sess->OutputSaveLen);
+		if (curPrompt.contains("password", Qt::CaseInsensitive)
+			|| curPrompt.contains("passwd", Qt::CaseInsensitive))
+			suppressEcho = true;
+	}
+
 	// if multiline input (eg from copy/paste) replace LF with CR
 
 	char * ptr;
@@ -2440,6 +2870,8 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 	if (g_bbsCache)
 		g_bbsCache->onCommandSent(Sess, QString(stringData));
 
+	sessionLogTx(QString(stringData));
+
 	stringData.append('\n');
 
 	Msgptr = stringData.data();
@@ -2471,6 +2903,7 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 
 			Send_UI(0, 0xF0, MYCALL, Sess->UIDEST, (unsigned char *)Msg, (int)strlen(Msg));
 
+			if (!g_quietSend)
 			WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
 				Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
 
@@ -2493,6 +2926,7 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 
 			SendtoAX25(Sess->KISSSession, (unsigned char *)Msg, (int)strlen(Msg));
 
+			if (!g_quietSend)
 			WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
 				Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
 
@@ -2516,6 +2950,7 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 
 			AGW_AX25_data_in(Sess->AGWSession, (unsigned char *)Msg, (int)strlen(Msg));
 
+			if (!g_quietSend)
 			WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
 				Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
 
@@ -2539,6 +2974,7 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 
 			VARADataSock->write(Msg);
 
+			if (!g_quietSend)
 			WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
 				Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
 
@@ -2562,8 +2998,15 @@ void QtTermTCP::LreturnPressed(Ui_ListenSession * Sess)
 
 			Sess->clientSocket->write(Msg);
 
-			WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
-				Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
+			if (g_quietSend)
+				;	// BBS 2.0 "No terminal": the window's command is not echoed
+			else if (suppressEcho)
+				// Password: flush the prompt line without showing what was typed.
+				WritetoOutputWindowEx(Sess, (unsigned char *)"\r", 1,
+					Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);
+			else
+				WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
+					Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, EchoText);		// Black
 
 //			Sess->termWindow->insertPlainText(Msg);
 
@@ -2721,6 +3164,31 @@ extern "C" int SocketSend(Ui_ListenSession * Sess, char * Buffer, int len)
 	if (Socket && Socket->state() == QAbstractSocket::ConnectedState)
 		return Socket->write(Buffer, len);
 
+	return 0;
+}
+
+// Transport-agnostic send: write to whatever the session is connected over --
+// connected KISS/AGW packet, the VARA/Mercury data socket, or Telnet. Mirrors
+// the per-transport branches in LreturnPressed so the bulletin live-sender can
+// post ON AIR, not just over Telnet.
+extern "C" int SessionWrite(Ui_ListenSession * Sess, char * Buffer, int len)
+{
+	if (!Sess)
+		return 0;
+	if (Sess->KISSSession)
+	{
+		SendtoAX25(Sess->KISSSession, (unsigned char *)Buffer, len);
+		return len;
+	}
+	if (Sess->AGWSession)
+	{
+		AGW_AX25_data_in(Sess->AGWSession, (unsigned char *)Buffer, len);
+		return len;
+	}
+	if (VARASock && VARASock->Sess == Sess)
+		return VARADataSock ? VARADataSock->write(Buffer, len) : 0;
+	if (Sess->clientSocket && Sess->clientSocket->state() == QAbstractSocket::ConnectedState)
+		return Sess->clientSocket->write(Buffer, len);
 	return 0;
 }
 
@@ -4245,6 +4713,8 @@ void QtTermTCP::onSocketStateChanged(QAbstractSocket::SocketState socketState)
 		WritetoOutputWindowEx(Sess, (unsigned char *)Msg, (int)strlen(Msg),
 			Sess->termWindow, &Sess->OutputSaveLen, Sess->OutputSave, WarningText);		// Red
 
+		if (g_bbsCache) g_bbsCache->onDisconnect(Sess);
+
 		if (TermMode == MDI)
 		{
 			if (Sess->SessionType == Mon)			// Mon Only
@@ -5072,6 +5542,7 @@ void QtTermTCP::VARAreadyRead()
 			if (Sess)
 			{
 				WritetoOutputWindow(Sess, (unsigned char *)"Disconnected\r\n", 14);
+				if (g_bbsCache) g_bbsCache->onDisconnect(Sess);
 				VARASock->Sess = 0;
 				VARADataSock->Sess = 0;
 

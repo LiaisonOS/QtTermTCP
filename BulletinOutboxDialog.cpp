@@ -6,6 +6,7 @@
 
 #include "BulletinOutboxDialog.h"
 #include "BulletinComposer.h"
+#include "BulletinLiveSender.h"   // liveBulletinSend()
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -205,6 +206,12 @@ void BulletinOutboxDialog::onCompose()
 {
     BulletinComposer dlg(this);
     if (dlg.exec() == QDialog::Accepted) {
+        if (dlg.action() == BulletinComposer::SendLive &&
+            !liveBulletinSend(dlg.result())) {
+            QMessageBox::warning(this, "Not sent",
+                "No active Telnet BBS session (or a send is already running).\n"
+                "The bulletin was saved to Pending — you can send it later.");
+        }
         m_filterId = 0;
         m_filterGroup->button(0)->setChecked(true);
         refresh();
@@ -226,8 +233,15 @@ void BulletinOutboxDialog::onEdit()
     }
     BulletinComposer dlg(this);
     dlg.loadForEdit(b);
-    if (dlg.exec() == QDialog::Accepted)
+    if (dlg.exec() == QDialog::Accepted) {
+        if (dlg.action() == BulletinComposer::SendLive &&
+            !liveBulletinSend(dlg.result())) {
+            QMessageBox::warning(this, "Not sent",
+                "No active Telnet BBS session (or a send is already running).\n"
+                "The bulletin was saved to Pending — you can send it later.");
+        }
         refresh();
+    }
 }
 
 

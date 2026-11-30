@@ -62,6 +62,7 @@ private:
     QLabel *m_bandLabel;
     QTableWidget *m_table;
     QLabel *m_infoLabel;
+    QString m_refreshNote;   // "refreshed HH:mm UTC: N stations in the online list"
     QPushButton *m_selectBtn;
     QPushButton *m_editBtn;
     QPushButton *m_deleteBtn;

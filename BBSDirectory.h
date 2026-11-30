@@ -97,7 +97,11 @@ private:
     void reloadFromDb();
     void writeStationToDb(const BBSStation &station);
     void parseJson(const QByteArray &data);
-    void mergeJson(const QByteArray &data);
+    bool mergeJson(const QByteArray &data, QString *why = nullptr);   // false = not valid JSON
+public:
+    int lastOnlineCount() const { return m_lastOnlineCount; }        // stations in the last online list
+private:
+    int m_lastOnlineCount = -1;
     bool hourMatch(const QString &hours, int utcHour) const;
     QString jsonFilePath() const;
 

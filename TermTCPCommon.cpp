@@ -6,6 +6,8 @@
 
 #include "QtTermTCP.h"
 #include "BBSCache.h"
+#include "Node2Window.h"
+#include "BulletinLiveSender.h"
 
 #define _CRT_SECURE_NO_WARNINGS
 
@@ -172,9 +174,33 @@ void ProcessReceivedData(Ui_ListenSession * Sess, unsigned char * Buffer, int le
 	unsigned char * Buffptr;
 	unsigned char * FEptr = 0;
 
+	// BBS 2.0 "No terminal": decided BEFORE this chunk is parsed, so the
+	// chunk carrying the closing prompt is hidden too.
+	const bool quietReply = g_bbsCache && g_bbsCache->isQuiet(Sess);
+
 	// Feed data to BBS cache for session detection and storage
 	if (g_bbsCache)
 		g_bbsCache->onDataReceived(Sess, (const char *)Buffer, len);
+
+	// Node 2.0 window (when open) follows this session's traffic.
+	if (g_node2)
+		g_node2->feed(Sess, (const char *)Buffer, len, quietReply);
+
+	// Drive an in-progress "Send over this Telnet session" bulletin post: it
+	// watches the inbound BBS text for the title/body prompts and the BID.
+	if (g_bulletinLive && g_bulletinLive->busy())
+		g_bulletinLive->feedInbound(Sess, (const char *)Buffer, len);
+
+	// Raw session logger (Setup > Log Session to File) — verbatim node output.
+	sessionLogRx((const char *)Buffer, len);
+
+	// Parsed and logged above; not written to the terminal.
+	if (quietReply)
+		return;
+
+	// Node 2.0 open with "No terminal": this session's traffic shows in its tabs only.
+	if (g_node2 && g_node2->hidesTerminal(Sess))
+		return;
 
 	if (Sess->InputMode == 'Y')			// Yapp
 	{

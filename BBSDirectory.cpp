@@ -1,4 +1,6 @@
 #include "BBSDirectory.h"
+#include <QDateTime>
+#include <QUrlQuery>
 #include <QNetworkRequest>
 #include <QSet>
 #include <QFile>
@@ -126,6 +128,10 @@ void BBSDirectory::reloadFromDb()
             QString bwStr = bq.value(4).toString();
             for (const QString &s : bwStr.split(',', Qt::SkipEmptyParts))
                 be.bandwidth.append(s.trimmed().toInt());
+            // HF with no bandwidth given = 500 (the HF default); VHF stays
+            // empty = any.
+            if (be.bandwidth.isEmpty() && be.frequency > 0 && be.frequency < 30000000)
+                be.bandwidth.append(500);
             st.bands.append(be);
         }
         m_stations.append(st);
@@ -196,8 +202,18 @@ void BBSDirectory::loadFromFile(const QString &path)
 
 void BBSDirectory::fetchFromUrl(const QString &url)
 {
+    // Always a fresh copy: a unique query and no-cache, so neither GitHub's
+    // cache servers nor a proxy can hand back the list from before a push.
     QUrl qurl(url);
+    if (qurl.scheme().startsWith("http")) {
+        QUrlQuery q(qurl);
+        q.addQueryItem("t", QString::number(QDateTime::currentMSecsSinceEpoch()));
+        qurl.setQuery(q);
+    }
     QNetworkRequest req(qurl);
+    req.setRawHeader("Cache-Control", "no-cache");
+    req.setRawHeader("Pragma", "no-cache");
+    req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     req.setAttribute(QNetworkRequest::User, QString("json"));
     m_nam->get(req);
 }
@@ -243,8 +259,17 @@ void BBSDirectory::onNetworkReply(QNetworkReply *reply)
         return;
     }
 
-    // Default: JSON station list — merge to preserve local edits/additions
-    mergeJson(data);
+    // Default: JSON station list — merge to preserve local edits/additions.
+    // Not JSON (a cached/error page, a proxy...): say what came back.
+    QString why;
+    if (!mergeJson(data, &why)) {
+        const QString start = QString::fromUtf8(data.left(120)).simplified();
+        emit fetchError(QString("What came back is not a valid directory (%1).\n"
+                                "%2 bytes from %3, starting with:\n%4")
+                            .arg(why).arg(data.size())
+                            .arg(reply->url().toString(), start.isEmpty() ? QStringLiteral("(nothing)") : start));
+        return;
+    }
     emit loaded();
 }
 
@@ -292,16 +317,18 @@ void BBSDirectory::parseJson(const QByteArray &data)
     // parseJson is only used for migration — caller writes to DB separately
 }
 
-void BBSDirectory::mergeJson(const QByteArray &data)
+bool BBSDirectory::mergeJson(const QByteArray &data, QString *why)
 {
     QJsonParseError err;
     QJsonDocument doc = QJsonDocument::fromJson(data, &err);
     if (doc.isNull()) {
         qDebug() << "BBSDirectory: JSON parse error:" << err.errorString();
-        return;
+        if (why) *why = err.errorString();
+        return false;
     }
 
     QJsonArray stationArr = doc.object().value("stations").toArray();
+    m_lastOnlineCount = stationArr.size();
 
     // Build set of callsigns in the online JSON
     QSet<QString> onlineCallsigns;
@@ -329,13 +356,16 @@ void BBSDirectory::mergeJson(const QByteArray &data)
         QJsonObject sObj = sv.toObject();
         QString callsign = sObj.value("callsign").toString();
 
-        // Skip if user has a local-only version — their edits win
+        // Skip if user has a local-only version — their edits win. Not when
+        // it has no channel at all: that is a broken entry (the old editor
+        // dropped channels typed in MHz), not an edit - take the online one.
         if (m_db.isOpen()) {
             QSqlQuery chk(m_db);
-            chk.prepare("SELECT local_only FROM stations WHERE callsign = ? COLLATE NOCASE");
+            chk.prepare("SELECT s.local_only, (SELECT COUNT(*) FROM bands b WHERE b.station_id = s.id) "
+                        "FROM stations s WHERE s.callsign = ? COLLATE NOCASE");
             chk.addBindValue(callsign);
             chk.exec();
-            if (chk.next() && chk.value(0).toInt() != 0)
+            if (chk.next() && chk.value(0).toInt() != 0 && chk.value(1).toInt() > 0)
                 continue;
         }
 
@@ -366,6 +396,7 @@ void BBSDirectory::mergeJson(const QByteArray &data)
         writeStationToDb(st);
     }
     reloadFromDb();
+    return true;
 }
 
 void BBSDirectory::addOrUpdateStation(const BBSStation &station)
@@ -426,7 +457,8 @@ QList<BBSStation> BBSDirectory::filtered(const QString &bandFilter,
         for (const BBSBandEntry &be : st.bands) {
             if (!bandFilter.isEmpty() && be.band != bandFilter)
                 continue;
-            if (bandwidthFilter > 0 && !be.bandwidth.contains(bandwidthFilter))
+            // No bandwidth given (VHF, packet, ...) = any: never hidden by it.
+            if (bandwidthFilter > 0 && !be.bandwidth.isEmpty() && !be.bandwidth.contains(bandwidthFilter))
                 continue;
             if (!hourMatch(be.hours, hourFilter))
                 continue;

@@ -1,5 +1,6 @@
 #include "BBSDirectoryDialog.h"
 #include "BBSStationEditor.h"
+#include <QColor>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -176,7 +177,7 @@ void BBSDirectoryDialog::applyFilters()
         int hiddenByHour = 0;
         for (const BBSStation &st : allBand) {
             for (const BBSBandEntry &be : st.bands) {
-                if (m_bwFilter > 0 && !be.bandwidth.contains(m_bwFilter))
+                if (m_bwFilter > 0 && !be.bandwidth.isEmpty() && !be.bandwidth.contains(m_bwFilter))
                     hiddenByBw++;
                 else if (!hourMatch_local(be.hours, utcHour))
                     hiddenByHour++;
@@ -220,6 +221,24 @@ void BBSDirectoryDialog::populateTable(const QList<BBSStation> &stations)
 
     int rowCount = 0;
     for (const BBSStation &st : stations) {
+        if (st.bands.isEmpty()) {
+            // A station with no channel (Show All): one row, so it can be
+            // seen, edited or deleted. Nothing to QSY to.
+            m_table->insertRow(rowCount);
+            QTableWidgetItem *cs = new QTableWidgetItem(st.callsign);
+            cs->setData(Qt::UserRole, st.callsign);
+            m_table->setItem(rowCount, 0, cs);
+            m_table->setItem(rowCount, 1, new QTableWidgetItem(st.network));
+            m_table->setItem(rowCount, 2, new QTableWidgetItem(st.grid.toUpper()));
+            QTableWidgetItem *none = new QTableWidgetItem("no channel — Edit to add one");
+            none->setForeground(QColor("#c62828"));
+            m_table->setItem(rowCount, 5, none);
+            QTableWidgetItem *fq = new QTableWidgetItem();
+            fq->setData(Qt::UserRole + 1, (quint64)0);
+            m_table->setItem(rowCount, 6, fq);
+            ++rowCount;
+            continue;
+        }
         for (const BBSBandEntry &be : st.bands) {
             m_table->insertRow(rowCount);
 
@@ -297,7 +316,8 @@ void BBSDirectoryDialog::populateTable(const QList<BBSStation> &stations)
 
     m_table->setSortingEnabled(true);
     m_table->sortByColumn(3, Qt::AscendingOrder);   // Distance until % is ready
-    m_infoLabel->setText(QString("%1 station entr%2").arg(rowCount).arg(rowCount == 1 ? "y" : "ies"));
+    m_infoLabel->setText(QString("%1 station entr%2").arg(rowCount).arg(rowCount == 1 ? "y" : "ies")
+                         + m_refreshNote);        // stays after a redraw (Show All, band...)
     m_selectBtn->setEnabled(false);
     m_editBtn->setEnabled(false);
     m_deleteBtn->setEnabled(false);
@@ -322,6 +342,9 @@ void BBSDirectoryDialog::onRefresh()
     *connLoaded = connect(m_dir, &BBSDirectory::loaded, this, [this, connLoaded, connError](){
         disconnect(*connLoaded); delete connLoaded;
         disconnect(*connError);  delete connError;
+        m_refreshNote = QString("  —  refreshed %1 UTC: %2 stations in the online list")
+                            .arg(QDateTime::currentDateTimeUtc().toString("HH:mm"))
+                            .arg(m_dir->lastOnlineCount());
         applyFilters();
     });
     *connError = connect(m_dir, &BBSDirectory::fetchError, this, [this, connLoaded, connError](const QString &err){
@@ -341,6 +364,7 @@ void BBSDirectoryDialog::onSelect()
     QTableWidgetItem *bandItem = m_table->item(row, 5);
     if (!callItem || !freqItem || !bandItem) return;
 
+    if (freqItem->data(Qt::UserRole + 1).toULongLong() == 0) return;   // no channel: nothing to QSY to
     m_selection.callsign  = callItem->data(Qt::UserRole).toString();
     m_selection.frequency = freqItem->data(Qt::UserRole + 1).toULongLong();
     m_selection.band      = bandItem->data(Qt::UserRole + 2).toString();
@@ -383,7 +407,10 @@ void BBSDirectoryDialog::onEditStation()
     BBSStationEditor editor(found, this);
     if (editor.exec() != QDialog::Accepted) return;
 
-    m_dir->addOrUpdateStation(editor.result());
+    // Edited here = yours: Refresh Online leaves it alone from now on.
+    BBSStation edited = editor.result();
+    edited.localOnly = true;
+    m_dir->addOrUpdateStation(edited);
     applyFilters();
 }
 
@@ -422,6 +449,14 @@ void BBSDirectoryDialog::updateProbColumn()
         if (distKm < 0) {
             probItem->setText("—");
             probItem->setData(Qt::UserRole, -1);
+            probItem->setToolTip("No grid square for this station: no distance, no probability.");
+            continue;
+        }
+        if (band == "2m" || band == "70cm" || band == "1.25m") {
+            // VHF/UHF: line of sight, not HF sky-wave - the HF formula means nothing.
+            probItem->setText("—");
+            probItem->setData(Qt::UserRole, -1);
+            probItem->setToolTip("VHF/UHF: line of sight - no HF propagation estimate.");
             continue;
         }
         int prob = BBSDirectory::connectionProbability(band, distKm, utcHour, m_conditions);

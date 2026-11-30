@@ -25,6 +25,7 @@ private slots:
 
 private:
     void populateBandRow(int row, const BBSBandEntry &be);
+    static quint64 parseFrequency(const QString &text);
     BBSBandEntry readBandRow(int row) const;
 
     QLineEdit *m_callsign;

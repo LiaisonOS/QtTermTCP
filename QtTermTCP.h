@@ -135,6 +135,11 @@ public:
 	static void setFonts();
 	~QtTermTCP();
 
+	// Send a command over the active session exactly as if the operator had
+	// typed it (echo + cache notify + correct transport). Used by the live
+	// bulletin "Refresh" / Node-help "Refresh" to re-send "?" on RF or Telnet.
+	void sendActiveSessionCommand(const QString &cmd);
+
 private slots:
 	void Disconnect();
 	void doYAPPSend();
@@ -223,6 +228,10 @@ private slots:
 	void showBBSCache();
 	void showBBSDirectory();
 	void showBulletinOutbox();
+	void showNodeHelp();
+	void showBbs2();
+	void showNode2();
+	void toggleSessionLog(bool on);
 	void onBBSDetected(Ui_ListenSession *sess, const QString &node);
 
 protected:
@@ -256,15 +265,28 @@ private:
 	QAction *bbsCacheAction;
 	QAction *bbsDirectoryAction;
 	QAction *bulletinOutboxAction;
+	QAction *nodeHelpAction;
+	QAction *sessionLogAction;
+	QAction *bbs2Action;
+	QAction *node2Action;
 	BBSCacheDialog *m_bbsCacheDialog = nullptr;
 	BBSDirectory *m_bbsDirectory = nullptr;
 	class BulletinOutboxDialog *m_bulletinOutboxDialog = nullptr;
+	class NodeHelpDialog *m_nodeHelpDialog = nullptr;
+	class Bbs2Window *m_bbs2Window = nullptr;
+	class Node2Window *m_node2Window = nullptr;
 
 	QList<myTcpSocket*>  _sockets;
+
+	QPoint m_termClickPos;   // press point, to tell a click from a drag-select
+	int    m_termHoverBlock = -1;   // line under the mouse, for hover underline
 
 	QWidget *centralWidget;
 	void ConnecttoKISS();
 	void KISSTimer();
+
+	// "R <id>" for the bulletin line/block under a terminal point, or empty.
+	QString bulletinCmdAt(QTextEdit *tw, const QPoint &pos, QTextCursor *outCur);
 };
 
 extern "C"
@@ -292,3 +314,7 @@ extern "C"
 char * strlop(char * buf, char delim);
 extern "C" void setMenus(int State);
 void Send_AGW_Ds_Frame(void * AGW);
+
+// Raw session logger (defined in QtTermTCP.cpp); the receive path calls RX.
+void sessionLogRx(const char *data, int len);
+void sessionLogTx(const QString &cmd);

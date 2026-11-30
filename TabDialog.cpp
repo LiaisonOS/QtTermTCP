@@ -691,11 +691,9 @@ void VARAConnect::openBBSDirectory()
 
     // Ensure global directory is loaded
     if (!g_bbsDirectory) {
+        // Loads its own database; the shipped JSON only when that is empty.
         g_bbsDirectory = new BBSDirectory();
-        QString localPath = g_bbsDirectory->localFilePath();
-        if (QFile::exists(localPath))
-            g_bbsDirectory->loadFromFile(localPath);
-        else {
+        if (g_bbsDirectory->stations().isEmpty()) {
             QString bundled = QCoreApplication::applicationDirPath() + "/bbs-directory.json";
             if (QFile::exists(bundled))
                 g_bbsDirectory->loadFromFile(bundled);

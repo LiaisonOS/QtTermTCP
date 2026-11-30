@@ -39,7 +39,12 @@ SOURCES += main.cpp\
         Bulletin.cpp \
         BulletinComposer.cpp \
         BulletinOutboxDialog.cpp \
-        BulletinSender.cpp
+        BulletinSender.cpp \
+        BulletinLiveSender.cpp \
+        NodeHelpDialog.cpp \
+        Bbs2Window.cpp \
+        Node2Window.cpp \
+        N2Views.cpp
 
 HEADERS  += QtTermTCP.h\
         TabDialog.h \
@@ -51,7 +56,12 @@ HEADERS  += QtTermTCP.h\
         Bulletin.h \
         BulletinComposer.h \
         BulletinOutboxDialog.h \
-        BulletinSender.h
+        BulletinSender.h \
+        BulletinLiveSender.h \
+        NodeHelpDialog.h \
+        Bbs2Window.h \
+        Node2Window.h \
+        N2Views.h
 
 FORMS    += QtTermTCP.ui\
         ListenPort.ui \
